@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Wessel Nieboer <wessel@weebl.me>
+Date: Tue, 8 Dec 2026 09:38:29 +0100
+Subject: [PATCH] nrf52 watchdog fixes
+
+- make sure all loop() calls feed watchdog
+- keep counting on cpu idle
+
+(cherry picked from commit a90399f7623a20da93766dd4bb55e33ebb6eaab8)
+---
+ examples/simple_secure_chat/main.cpp                    | 1 +
+ src/helpers/NRF52Board.cpp                              | 2 +-
+ src/helpers/NRF52Board.h                                | 2 +-
+ variants/heltec_meshpocket_v2/HeltecMeshPocketV2Board.h | 2 +-
+ variants/sensecap_solar/SenseCapSolarBoard.cpp          | 2 +-
+ variants/sensecap_solar/SenseCapSolarBoard.h            | 2 +-
+ 6 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/examples/simple_secure_chat/main.cpp b/examples/simple_secure_chat/main.cpp
+index 2e6ba712..aa01020f 100644
+--- a/examples/simple_secure_chat/main.cpp
++++ b/examples/simple_secure_chat/main.cpp
+@@ -605,6 +605,7 @@ void setup() {
+ }
+ 
+ void loop() {
++  board.loop();
+   the_mesh.loop();
+   rtc_clock.tick();
+ #ifdef HAS_EXTERNAL_WATCHDOG
+diff --git a/src/helpers/NRF52Board.cpp b/src/helpers/NRF52Board.cpp
+index e66e75d1..0a4add1b 100644
+--- a/src/helpers/NRF52Board.cpp
++++ b/src/helpers/NRF52Board.cpp
+@@ -50,7 +50,7 @@ void NRF52Board::initWatchdogTimer(uint32_t timeout_seconds) {
+   uint32_t ticks = (uint32_t)timeout_seconds * 32768UL;
+ 
+   // init watchdog
+-  nrf_wdt_behaviour_set(NRF_WDT, NRF_WDT_BEHAVIOUR_PAUSE_SLEEP_HALT);
++  nrf_wdt_behaviour_set(NRF_WDT, NRF_WDT_BEHAVIOUR_RUN_SLEEP); // keep counting while CPU idles, else a blocked loop task never trips it
+   nrf_wdt_reload_value_set(NRF_WDT, ticks);
+   nrf_wdt_reload_request_enable(NRF_WDT, NRF_WDT_RR0);
+ 
+diff --git a/src/helpers/NRF52Board.h b/src/helpers/NRF52Board.h
+index 9234cc23..38cdba09 100644
+--- a/src/helpers/NRF52Board.h
++++ b/src/helpers/NRF52Board.h
+@@ -59,7 +59,7 @@ public:
+   virtual void sleep(uint32_t secs) override;
+   virtual void loop() override;
+   bool isExternalPowered() override;
+-  void initWatchdogTimer(uint32_t timeout_ms);
++  void initWatchdogTimer(uint32_t timeout_seconds);
+   void feedWatchdogTimer();
+ 
+   void attachDynamicPrefs(KeyValueStore* prefs) { }  // no-op
+diff --git a/variants/heltec_meshpocket_v2/HeltecMeshPocketV2Board.h b/variants/heltec_meshpocket_v2/HeltecMeshPocketV2Board.h
+index 34fb8c34..6839acf1 100644
+--- a/variants/heltec_meshpocket_v2/HeltecMeshPocketV2Board.h
++++ b/variants/heltec_meshpocket_v2/HeltecMeshPocketV2Board.h
+@@ -8,7 +8,7 @@ public:
+   HeltecMeshPocketV2Board() : NRF52Board("MeshPocket_V2_OTA") {}
+   PowerBank powerBank;
+   void begin() override;
+-  void loop() override { powerBank.poll(); }
++  void loop() override { NRF52Board::loop(); powerBank.poll(); }
+   uint16_t getBattMilliVolts() override;
+   bool isChargerActive() override { return powerBank.snapshot().hasChargingInput(); }
+   bool toggleUsbData();
+diff --git a/variants/sensecap_solar/SenseCapSolarBoard.cpp b/variants/sensecap_solar/SenseCapSolarBoard.cpp
+index 058c1620..767af8f2 100644
+--- a/variants/sensecap_solar/SenseCapSolarBoard.cpp
++++ b/variants/sensecap_solar/SenseCapSolarBoard.cpp
+@@ -125,7 +125,7 @@ void SenseCapSolarBoard::updateWhiteStatusLed() {
+ }
+ 
+ void SenseCapSolarBoard::loop() {
+-  mesh::MainBoard::loop();   // keep base housekeeping (watchdog etc.) if it ever gains any
++  NRF52BoardDCDC::loop();   // base housekeeping (feeds the nRF52 watchdog)
+   updateWhiteStatusLed();
+ }
+ 
+diff --git a/variants/sensecap_solar/SenseCapSolarBoard.h b/variants/sensecap_solar/SenseCapSolarBoard.h
+index 1b4b5711..3c566257 100644
+--- a/variants/sensecap_solar/SenseCapSolarBoard.h
++++ b/variants/sensecap_solar/SenseCapSolarBoard.h
+@@ -29,7 +29,7 @@ public:
+ 
+ #ifdef SENSECAP_SOLAR_WHITE_LED
+   // Runs the white-LED heartbeat; invoked by the example main loops via the
+-  // existing board.loop() call (mesh::MainBoard::loop() is a no-op by default).
++  // existing board.loop() call (must chain to NRF52BoardDCDC::loop() to feed the watchdog).
+   void loop() override;
+   bool startOTAUpdate(const char *id, char reply[]) override;
+ #endif

@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Hildebrand <josh@fiveforge.com>
+Date: Sun, 6 Dec 2026 15:50:06 -0500
+Subject: [PATCH] Restart Rx after a runtime radio retune
+
+setParams() at runtime (tempradio and its revert, CMD_SET_RADIO_PARAMS) can
+leave the radio out of Rx while the wrapper state still says STATE_RX. On
+SX126x, RadioLib runs image calibration for frequency jumps >= 20 MHz, which
+returns the chip to standby, so the node is deaf until its next TX or AGC
+reset. Calling idle() after the retune lets the next recvRaw() restart Rx.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 53f604910398d63eab671a800218588e5e392211)
+---
+ examples/companion_radio/MyMesh.cpp     | 1 +
+ examples/simple_repeater/MyMesh.cpp     | 2 ++
+ examples/simple_room_server/MyMesh.cpp  | 2 ++
+ examples/simple_sensor/SensorMesh.cpp   | 2 ++
+ src/helpers/esp32/ESPNOWRadio.h         | 1 +
+ src/helpers/radiolib/RadioLibWrappers.h | 2 +-
+ 6 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 2ca0c97c..da9d4bba 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -1439,6 +1439,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       savePrefs();
+ 
+       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++      radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
+                          (uint32_t)cr);
+ 
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index be7d68e3..a231827e 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -1446,12 +1446,14 @@ void MyMesh::loop() {
+   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
+     set_radio_at = 0;                                     // clear timer
+     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
++    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Temp radio params");
+   }
+ 
+   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
+     revert_radio_at = 0;                                        // clear timer
+     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Radio params restored");
+   }
+ 
+diff --git a/examples/simple_room_server/MyMesh.cpp b/examples/simple_room_server/MyMesh.cpp
+index fbfbf52e..b130fecc 100644
+--- a/examples/simple_room_server/MyMesh.cpp
++++ b/examples/simple_room_server/MyMesh.cpp
+@@ -1068,12 +1068,14 @@ void MyMesh::loop() {
+   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
+     set_radio_at = 0;                                     // clear timer
+     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
++    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Temp radio params");
+   }
+ 
+   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
+     revert_radio_at = 0;                                        // clear timer
+     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Radio params restored");
+   }
+ 
+diff --git a/examples/simple_sensor/SensorMesh.cpp b/examples/simple_sensor/SensorMesh.cpp
+index 706ca030..16871d73 100644
+--- a/examples/simple_sensor/SensorMesh.cpp
++++ b/examples/simple_sensor/SensorMesh.cpp
+@@ -1114,12 +1114,14 @@ void SensorMesh::loop() {
+   if (set_radio_at && millisHasNowPassed(set_radio_at)) {   // apply pending (temporary) radio params
+     set_radio_at = 0;  // clear timer
+     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
++    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Temp radio params");
+   }
+ 
+   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) {   // revert radio params to orig
+     revert_radio_at = 0;  // clear timer
+     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Radio params restored");
+   }
+ 
+diff --git a/src/helpers/esp32/ESPNOWRadio.h b/src/helpers/esp32/ESPNOWRadio.h
+index f474215a..cb72836a 100644
+--- a/src/helpers/esp32/ESPNOWRadio.h
++++ b/src/helpers/esp32/ESPNOWRadio.h
+@@ -15,6 +15,7 @@ public:
+     // no-op
+   }
+   void powerOff() { /* no-op */ }
++  void idle() { /* no-op: no Rx state to restart */ }
+ 
+   void init();
+   int recvRaw(uint8_t* bytes, int sz) override;
+diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
+index 02ce8343..26e2f165 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.h
++++ b/src/helpers/radiolib/RadioLibWrappers.h
+@@ -22,7 +22,6 @@ protected:
+   int32_t _floor_sample_sum;
+   uint8_t _preamble_sf;
+ 
+-  void idle();
+   void startRecv();
+   float packetScoreInt(float snr, int sf, int packet_len);
+   virtual bool isReceivingPacket() =0;
+@@ -36,6 +35,7 @@ public:
+   }
+ 
+   void begin() override;
++  void idle();   // standby; the next recvRaw() restarts Rx. Call after a runtime setParams()
+   virtual void powerOff() { _radio->sleep(); }
+   int recvRaw(uint8_t* bytes, int sz) override;
+   uint32_t getEstAirtimeFor(int len_bytes) override;

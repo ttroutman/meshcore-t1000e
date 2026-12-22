@@ -1,0 +1,724 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: patch-build <build@localhost>
+Date: Sun, 20 Dec 2026 17:11:27 -0600
+Subject: [PATCH] companion: far fewer flash writes, clean low-battery
+ power-off, receive watchdog
+
+Measured on a T1000-E (nRF52840, 100 kB ExtraFS, 105 contacts) on a busy US city
+mesh, about 1000 adverts heard per day: every advert from a contact in the table
+rewrote /adv_blobs (18 kB, 1.0-1.1 s, 6-7 flash page erases) and, 5 s later, the
+whole contacts file (17 kB, 1.1-1.2 s, 8-9 page erases). The main loop, and so
+the radio, is blocked for all of that, and each rewrite is a window in which a
+reset or brown-out leaves a short file. All of the following is off unless the
+build asks for it, so other boards behave as before.
+
+Storage
+- scheduleContactsSave(): user edits keep the 5 s debounce. Changes that come
+  from the mesh only ever set or shorten the wait: BG_CONTACTS_WRITE_DELAY for
+  learned paths and room sync marks, ADV_CONTACTS_WRITE_DELAY for adverts.
+- ADV_BLOBS_RAM_CACHE: the advert blob table lives in RAM (18 kB) and is written
+  back in one piece every ADV_BLOBS_WRITE_INTERVAL_MS (6 h) at most.
+- flushPendingWrites(): contacts and blobs are written out before a commanded
+  reboot or power-off (app command, CLI, button, low battery).
+- hasPendingWork(): a pending save keeps the MCU from idling only once it is
+  due within 5 s; also stay awake while contacts are streamed to the app
+  (PR #4141).
+- Loading: names from the contacts and channels files are always terminated and
+  an impossible stored path length becomes 'unknown', so a damaged record cannot
+  run past its buffer.
+
+Battery (companion-orig UI, AUTO_SHUTDOWN_MILLIVOLTS)
+- Power off through the normal shutdown path after AUTO_SHUTDOWN_READINGS (5)
+  consecutive readings, 8 s apart, below the threshold. Skipped on external
+  power, and readings below 2.5 V are not treated as a battery.
+- LED blink timer and shutdown-tune timeout made wrap-safe (PR #4143).
+
+Radio (RX_SILENCE_RECOVERY_SECS)
+- If no sane packet has been received for this long, set the radio up again as
+  at boot (355 ms on a T1000-E) without restarting the MCU. Packets that start
+  with four zero bytes do not count as received. A queued or running send holds
+  this off for at most 30 s.
+
+Diagnostics
+- CLI 'get diag': contact saves, blob file writes, radio re-inits and free heap
+  since boot. T1P_TEST_HOOKS adds bench-only counters and 'test ...' commands.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ examples/companion_radio/DataStore.cpp   | 154 +++++++++++++++++++
+ examples/companion_radio/DataStore.h     |   8 +
+ examples/companion_radio/MyMesh.cpp      | 183 ++++++++++++++++++++++-
+ examples/companion_radio/MyMesh.h        |  14 ++
+ src/helpers/BaseChatMesh.h               |   1 +
+ src/helpers/ui/companion-orig/UITask.cpp |  50 ++++++-
+ src/helpers/ui/companion-orig/UITask.h   |   5 +
+ 7 files changed, 403 insertions(+), 12 deletions(-)
+
+diff --git a/examples/companion_radio/DataStore.cpp b/examples/companion_radio/DataStore.cpp
+index 06c56a7a..c472bdf4 100644
+--- a/examples/companion_radio/DataStore.cpp
++++ b/examples/companion_radio/DataStore.cpp
+@@ -46,6 +46,44 @@ static File openWrite(FILESYSTEM* fs, const char* filename) {
+   static uint32_t _ContactsChannelsTotalBlocks = 0;
+ #endif
+ 
++#ifdef T1P_TEST_HOOKS
++// Measurement only: sit between LittleFS and the flash driver of the contacts filesystem and count what the
++// driver's single 4 kB page cache has to do. Each page flush is one flash page erase + rewrite.
++static int (*t1p_orig_prog)(const struct lfs_config*, lfs_block_t, lfs_off_t, const void*, lfs_size_t);
++static int (*t1p_orig_erase)(const struct lfs_config*, lfs_block_t);
++static int (*t1p_orig_sync)(const struct lfs_config*);
++static uint32_t t1p_cur_page = 0xFFFFFFFF, t1p_page_flushes = 0, t1p_prog_bytes = 0;
++static void t1p_touch(const struct lfs_config* c, lfs_block_t block, lfs_off_t off) {
++  uint32_t page = (block * c->block_size + off) >> 12;
++  if (page != t1p_cur_page) {
++    if (t1p_cur_page != 0xFFFFFFFF) t1p_page_flushes++;
++    t1p_cur_page = page;
++  }
++}
++static int t1p_prog(const struct lfs_config* c, lfs_block_t block, lfs_off_t off, const void* buf, lfs_size_t size) {
++  t1p_touch(c, block, off);
++  t1p_prog_bytes += size;
++  return t1p_orig_prog(c, block, off, buf, size);
++}
++static int t1p_erase(const struct lfs_config* c, lfs_block_t block) {
++  t1p_touch(c, block, 0);
++  return t1p_orig_erase(c, block);
++}
++static int t1p_sync(const struct lfs_config* c) {
++  if (t1p_cur_page != 0xFFFFFFFF) { t1p_page_flushes++; t1p_cur_page = 0xFFFFFFFF; }
++  return t1p_orig_sync(c);
++}
++static uint32_t t1p_last_blob_ms = 0;   // how long the last write to /adv_blobs held up the main loop
++uint32_t DataStore::getTestPageFlushes() const { return t1p_page_flushes; }
++uint32_t DataStore::getTestProgBytes() const { return t1p_prog_bytes; }
++uint32_t DataStore::getTestLastBlobMs() const { return t1p_last_blob_ms; }
++  #define T1P_TIMER_START()   unsigned long t1p_t0 = millis()
++  #define T1P_TIMER_STOP(v)   (v) = millis() - t1p_t0
++#else
++  #define T1P_TIMER_START()
++  #define T1P_TIMER_STOP(v)
++#endif
++
+ void DataStore::begin() {
+ #if defined(RP2040_PLATFORM)
+   identity_store.begin();
+@@ -53,6 +91,14 @@ void DataStore::begin() {
+ 
+ #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
+   _ContactsChannelsTotalBlocks = _getContactsChannelsFS()->_getFS()->cfg->block_count;
++#ifdef T1P_TEST_HOOKS
++  {
++    struct lfs_config* cfg = (struct lfs_config*) _getContactsChannelsFS()->_getFS()->cfg;
++    t1p_orig_prog = cfg->prog;   cfg->prog = t1p_prog;
++    t1p_orig_erase = cfg->erase; cfg->erase = t1p_erase;
++    t1p_orig_sync = cfg->sync;   cfg->sync = t1p_sync;
++  }
++#endif
+   checkAdvBlobFile();
+   #if defined(EXTRAFS) || defined(QSPIFLASH)
+   migrateToSecondaryFS();
+@@ -280,6 +326,10 @@ File file = openRead(_getContactsChannelsFS(), "/contacts3");
+ 
+         if (!success) break; // EOF
+ 
++        // a record from a damaged file must not be able to run a string or a path off the end of its buffer
++        c.name[sizeof(c.name) - 1] = 0;
++        if (c.out_path_len != OUT_PATH_UNKNOWN && !mesh::Packet::isValidPathLen(c.out_path_len)) c.out_path_len = OUT_PATH_UNKNOWN;
++
+         c.id = mesh::Identity(pub_key);
+         if (!host->onContactLoaded(c)) full = true;
+       }
+@@ -335,6 +385,8 @@ void DataStore::loadChannels(DataStoreHost* host) {
+ 
+         if (!success) break; // EOF
+ 
++        ch.name[sizeof(ch.name) - 1] = 0;   // never hand on an unterminated name from a damaged file
++
+         if (host->onChannelLoaded(channel_idx, ch)) {
+           channel_idx++;
+         } else {
+@@ -498,6 +550,102 @@ void DataStore::migrateToSecondaryFS() {
+   }
+ }
+ 
++#ifdef ADV_BLOBS_RAM_CACHE
++// The whole blob table lives in RAM and is written back in one piece, at most every ADV_BLOBS_WRITE_INTERVAL_MS
++// or when flushed before a reboot/power-off. Updating a single record of /adv_blobs in place makes LittleFS v1
++// copy the rest of the file, so every advert heard costs several 4 kB flash page erases (and a window in which
++// a reset can lose a page that other files share). Only the 'share contact' functions read these blobs.
++#ifndef ADV_BLOBS_WRITE_INTERVAL_MS
++  #define ADV_BLOBS_WRITE_INTERVAL_MS  (6UL * 60 * 60 * 1000)
++#endif
++
++static BlobRec blob_cache[MAX_BLOBRECS];
++static bool blob_cache_loaded = false;
++static bool blob_cache_dirty = false;
++static unsigned long blob_cache_dirty_since = 0;
++
++static void loadBlobCache(FILESYSTEM* fs) {
++  if (blob_cache_loaded) return;
++  blob_cache_loaded = true;
++  memset(blob_cache, 0, sizeof(blob_cache));
++  File file = fs->open("/adv_blobs", FILE_O_READ);
++  if (file) {
++    for (int i = 0; i < MAX_BLOBRECS; i++) {
++      if (file.read((uint8_t *) &blob_cache[i], sizeof(BlobRec)) != sizeof(BlobRec)) {
++        memset(&blob_cache[i], 0, sizeof(BlobRec));   // short file
++        break;
++      }
++      if (blob_cache[i].len > MAX_ADVERT_PKT_LEN) {
++        memset(&blob_cache[i], 0, sizeof(BlobRec));   // damaged record
++      }
++    }
++    file.close();
++  }
++}
++
++uint8_t DataStore::getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) {
++  loadBlobCache(_getContactsChannelsFS());
++  for (int i = 0; i < MAX_BLOBRECS; i++) {
++    const BlobRec& rec = blob_cache[i];
++    if (rec.len > 0 && memcmp(key, rec.key, sizeof(rec.key)) == 0) {  // only match by 7 byte prefix
++      memcpy(dest_buf, rec.data, rec.len);
++      return rec.len;
++    }
++  }
++  return 0;  // not found
++}
++
++bool DataStore::putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], uint8_t len) {
++  if (len < PUB_KEY_SIZE+4+SIGNATURE_SIZE || len > MAX_ADVERT_PKT_LEN) return false;
++  loadBlobCache(_getContactsChannelsFS());
++
++  // search for matching key OR evict by oldest timestamp
++  int found = 0;
++  uint32_t min_timestamp = 0xFFFFFFFF;
++  for (int i = 0; i < MAX_BLOBRECS; i++) {
++    if (memcmp(key, blob_cache[i].key, sizeof(blob_cache[i].key)) == 0) {  // only match by 7 byte prefix
++      found = i;
++      break;
++    }
++    if (blob_cache[i].timestamp < min_timestamp) {
++      min_timestamp = blob_cache[i].timestamp;
++      found = i;
++    }
++  }
++
++  BlobRec& rec = blob_cache[found];
++  memset(&rec, 0, sizeof(rec));
++  memcpy(rec.key, key, sizeof(rec.key));  // just record 7 byte prefix of key
++  memcpy(rec.data, src_buf, len);
++  rec.len = len;
++  rec.timestamp = _clock->getCurrentTime();
++
++  if (!blob_cache_dirty) {
++    blob_cache_dirty = true;
++    blob_cache_dirty_since = millis();
++  }
++  return true;
++}
++
++void DataStore::flushBlobs(bool force) {
++  if (!blob_cache_dirty) return;
++  if (!force && (unsigned long)(millis() - blob_cache_dirty_since) < ADV_BLOBS_WRITE_INTERVAL_MS) return;
++
++  T1P_TIMER_START();
++  File file = openWrite(_getContactsChannelsFS(), "/adv_blobs");
++  if (file) {
++    for (int i = 0; i < MAX_BLOBRECS; i++) {
++      if (file.write((uint8_t *) &blob_cache[i], sizeof(BlobRec)) != sizeof(BlobRec)) break;   // write failed
++    }
++    file.close();
++    n_blob_writes++;
++  }
++  blob_cache_dirty = false;
++  T1P_TIMER_STOP(t1p_last_blob_ms);
++}
++#else
++void DataStore::flushBlobs(bool force) { }
++
+ uint8_t DataStore::getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]) {
+   File file = openRead(_getContactsChannelsFS(), "/adv_blobs");
+   uint8_t len = 0;  // 0 = not found
+@@ -518,6 +666,7 @@ uint8_t DataStore::getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_b
+ bool DataStore::putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], uint8_t len) {
+   if (len < PUB_KEY_SIZE+4+SIGNATURE_SIZE || len > MAX_ADVERT_PKT_LEN) return false;
+   checkAdvBlobFile();
++  T1P_TIMER_START();
+   File file = _getContactsChannelsFS()->open("/adv_blobs", FILE_O_WRITE);
+   if (file) {
+     uint32_t pos = 0, found_pos = 0;
+@@ -548,14 +697,19 @@ bool DataStore::putBlobByKey(const uint8_t key[], int key_len, const uint8_t src
+     file.write((uint8_t *) &tmp, sizeof(tmp));
+ 
+     file.close();
++    n_blob_writes++;
++    T1P_TIMER_STOP(t1p_last_blob_ms);
+     return true;
+   }
+   return false; // error
+ }
++#endif  // ADV_BLOBS_RAM_CACHE
+ bool DataStore::deleteBlobByKey(const uint8_t key[], int key_len) {
+   return true; // this is just a stub on NRF52/STM32 platforms
+ }
+ #else
++void DataStore::flushBlobs(bool force) { }
++
+ inline void makeBlobPath(const uint8_t key[], int key_len, char* path, size_t path_size) {
+   char fname[18];
+   if (key_len > 8) key_len = 8; // just use first 8 bytes (prefix)
+diff --git a/examples/companion_radio/DataStore.h b/examples/companion_radio/DataStore.h
+index b2100fed..93d5fdb4 100644
+--- a/examples/companion_radio/DataStore.h
++++ b/examples/companion_radio/DataStore.h
+@@ -43,6 +43,13 @@ public:
+   uint8_t getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]);
+   bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], uint8_t len);
+   bool deleteBlobByKey(const uint8_t key[], int key_len);
++  void flushBlobs(bool force);   // write out advert blobs held in RAM (only does something with ADV_BLOBS_RAM_CACHE)
++  uint32_t getNumBlobFileWrites() const { return n_blob_writes; }
++#ifdef T1P_TEST_HOOKS
++  uint32_t getTestPageFlushes() const;
++  uint32_t getTestProgBytes() const;
++  uint32_t getTestLastBlobMs() const;
++#endif
+   File openRead(const char* filename);
+   File openRead(FILESYSTEM* fs, const char* filename);
+   bool removeFile(const char* filename);
+@@ -51,5 +58,6 @@ public:
+   uint32_t getStorageTotalKb() const;
+ 
+ private:
++  uint32_t n_blob_writes = 0;
+   FILESYSTEM* _getContactsChannelsFS() const { if (_fsExtra) return _fsExtra; return _fs;};
+ };
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index 2ca0c97c..6da54497 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -110,6 +110,17 @@
+ #define DIRECT_SEND_PERHOP_FACTOR       6.0f
+ #define DIRECT_SEND_PERHOP_EXTRA_MILLIS 250
+ #define LAZY_CONTACTS_WRITE_DELAY       5000
++// Contact changes that come from the mesh can wait much longer than edits made by the user: every save rewrites
++// the whole contacts file (measured on a T1000-E with 105 contacts: 1.2 s with the main loop blocked and 8-9 flash
++// page erases, for every advert heard). Both default to the same delay as user edits.
++//  BG_CONTACTS_WRITE_DELAY   learned paths and room-server sync marks
++//  ADV_CONTACTS_WRITE_DELAY  adverts (new or refreshed contacts): the mesh repeats these anyway
++#ifndef BG_CONTACTS_WRITE_DELAY
++  #define BG_CONTACTS_WRITE_DELAY       LAZY_CONTACTS_WRITE_DELAY
++#endif
++#ifndef ADV_CONTACTS_WRITE_DELAY
++  #define ADV_CONTACTS_WRITE_DELAY      BG_CONTACTS_WRITE_DELAY
++#endif
+ 
+ #define PUBLIC_GROUP_PSK                "izOH6cXN6mrJ5e26oRXNcg=="
+ 
+@@ -290,6 +301,11 @@ uint8_t MyMesh::getExtraAckTransmitCount() const {
+ }
+ 
+ void MyMesh::logRxRaw(float snr, float rssi, const uint8_t raw[], int len) {
++#ifdef RX_SILENCE_RECOVERY_SECS
++  // Proof of life for the receiver. A packet that starts with four zero bytes does not count: that is what
++  // the LR1110 hands over when its Rx buffer offset has slipped (see CustomLR1110::getPacketLength()).
++  if (len >= 4 && (raw[0] | raw[1] | raw[2] | raw[3]) != 0) _rx_alive_at = millis();
++#endif
+   if (_serial->isConnected() && len + 3 <= MAX_FRAME_SIZE) {
+     int i = 0;
+     out_frame[i++] = PUSH_CODE_LOG_RX_DATA;
+@@ -390,7 +406,7 @@ void MyMesh::onDiscoveredContact(ContactInfo &contact, bool is_new, uint8_t path
+ 
+   if (_listener) _listener->onDiscoveredContact(contact, is_new, path_len, path);
+ 
+-  if (!is_new) dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY); // only schedule lazy write for contacts that are in contacts[]
++  if (!is_new) scheduleContactsSave(ADV_CONTACTS_WRITE_DELAY, false); // only schedule lazy write for contacts that are in contacts[]
+ }
+ 
+ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
+@@ -398,7 +414,7 @@ void MyMesh::onContactPathUpdated(const ContactInfo &contact) {
+   memcpy(&out_frame[1], contact.id.pub_key, PUB_KEY_SIZE);
+   _serial->writeFrame(out_frame, 1 + PUB_KEY_SIZE); // NOTE: app may not be connected
+ 
+-  dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
++  scheduleContactsSave(BG_CONTACTS_WRITE_DELAY, false);
+ }
+ 
+ ContactInfo*  MyMesh::processAck(const uint8_t *data) {
+@@ -538,7 +554,7 @@ void MyMesh::onSignedMessageRecv(const ContactInfo &from, mesh::Packet *pkt, uin
+                                  const uint8_t *sender_prefix, const char *text) {
+   markConnectionActive(from);
+   // from.sync_since change needs to be persisted
+-  dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
++  scheduleContactsSave(BG_CONTACTS_WRITE_DELAY, false);
+   queueMessage(from, TXT_TYPE_SIGNED_PLAIN, pkt, sender_timestamp, sender_prefix, 4, text);
+ }
+ 
+@@ -1399,6 +1415,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+     }
+   } else if (cmd_frame[0] == CMD_IMPORT_CONTACT && len > 2 + 32 + 64) {
+     if (importContact(&cmd_frame[1], len - 1)) {
++      scheduleContactsSave(LAZY_CONTACTS_WRITE_DELAY, true);   // a user action: save soon (the looped-back advert alone would wait)
+       writeOKFrame();
+     } else {
+       writeErrFrame(ERR_CODE_ILLEGAL_ARG);
+@@ -1501,9 +1518,7 @@ void MyMesh::handleCmdFrame(size_t len) {
+       writeOKFrame();
+     }
+   } else if (cmd_frame[0] == CMD_REBOOT && memcmp(&cmd_frame[1], "reboot", 6) == 0) {
+-    if (dirty_contacts_expiry) { // is there are pending dirty contacts write needed?
+-      saveContacts();
+-    }
++    flushPendingWrites();   // pending dirty contacts / advert blobs
+     board.reboot();
+   } else if (cmd_frame[0] == CMD_GET_BATT_AND_STORAGE) {
+     uint8_t reply[11];
+@@ -2058,7 +2073,72 @@ static bool save_filter(const ContactInfo& c) {
+ }
+ 
+ void MyMesh::saveContacts() {
++#ifdef T1P_TEST_HOOKS
++  unsigned long t0 = millis();
++#endif
+   _store->saveContacts(this, save_filter);
++  n_contact_saves++;
++#ifdef T1P_TEST_HOOKS
++  t1p_last_save_ms = millis() - t0;
++  if (t1p_last_save_ms > t1p_max_save_ms) t1p_max_save_ms = t1p_last_save_ms;
++#endif
++}
++
++#ifdef RX_SILENCE_RECOVERY_SECS
++// Hearing nothing at all for this long is not normal on a live mesh; the receiver may be stuck (upstream issue
++// #4120: a T1000-E can go deaf after hours while it still transmits, until it is power-cycled). Set the radio
++// up again exactly as at boot, without restarting the MCU, so queued messages and the phone link survive.
++// Out of range of any mesh this simply repeats, once per period, and costs a fraction of a second.
++bool MyMesh::recoverRadio() {
++  bool ok = radio_init();     // hardware reset + full chip setup
++  radio_driver.begin();       // re-arm the interrupt; state back to idle so the next recvRaw() restarts Rx
++  if (ok) {
++    radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
++    radio_driver.setTxPower(_prefs.tx_power_dbm);
++    radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
++  }
++  return ok;
++}
++
++void MyMesh::checkRxWatchdog() {
++  const unsigned long period = (unsigned long)(RX_SILENCE_RECOVERY_SECS) * 1000UL;
++  unsigned long silent = millis() - _rx_alive_at;
++  if (silent < period) return;
++  // Don't cut off a send: wait for the queue to empty and for a packet that is on the air, but not for ever
++  // (a radio that can no longer get back into receive mode must not be able to hold this off).
++  if (silent < period + 30000UL && (_mgr->getOutboundTotal() > 0 || !radio_driver.isInRecvMode())) return;
++  _rx_alive_at = millis();                     // one attempt per period
++#ifdef T1P_TEST_HOOKS
++  unsigned long t0 = millis();
++#endif
++  if (recoverRadio()) {
++    n_radio_recoveries++;
++  } else {
++    n_radio_recover_fails++;
++  }
++#ifdef T1P_TEST_HOOKS
++  t1p_last_recover_ms = millis() - t0;
++#endif
++}
++#endif
++
++// Schedule a contacts save. User edits are debounced as before (each one restarts a short timer, so a bulk edit
++// ends in a single save). Changes that come from the mesh only ever set or shorten the wait: a steady stream of
++// them can neither postpone a save nor cause more than one per period.
++void MyMesh::scheduleContactsSave(uint32_t delay_millis, bool debounce) {
++  unsigned long when = futureMillis(delay_millis);
++  if (when == 0) when = 1;   // 0 means 'nothing pending'
++  if (debounce || dirty_contacts_expiry == 0 || (long)(dirty_contacts_expiry - when) > 0) {
++    dirty_contacts_expiry = when;
++  }
++}
++
++void MyMesh::flushPendingWrites() {
++  if (dirty_contacts_expiry) {
++    saveContacts();
++    dirty_contacts_expiry = 0;
++  }
++  _store->flushBlobs(true);
+ }
+ 
+ void MyMesh::enterCLIRescue() {
+@@ -2093,12 +2173,75 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
+     return true;
+   }
+ 
++  if (strcmp(command, "get diag") == 0) {
++    // since boot - cs: contact-file saves, bw: advert-blob file writes, rr: radio re-inits ok/failed,
++    // hf: free heap (bytes)
++    unsigned rr_ok = 0, rr_fail = 0;
++  #ifdef RX_SILENCE_RECOVERY_SECS
++    rr_ok = n_radio_recoveries; rr_fail = n_radio_recover_fails;
++  #endif
++    int hf = 0;
++  #if defined(NRF52_PLATFORM)
++    hf = dbgHeapFree();
++  #endif
++    sprintf(reply, "> cs:%lu bw:%lu rr:%u/%u hf:%d", (unsigned long)n_contact_saves,
++            (unsigned long)_store->getNumBlobFileWrites(), rr_ok, rr_fail, hf);
++  #ifdef T1P_TEST_HOOKS
++    // lb: low-battery trips / last battery reading (mV), pf: flash page flushes (emulated, upper bound),
++    // pb: bytes programmed, sv: last/longest contacts save (ms), bl: last advert-blob write (ms),
++    // rt: last radio re-init (ms), nc: contacts, dirty: seconds until the pending contacts save (-1 = none)
++    unsigned lb = 0, lb_mv = 0;
++    #if defined(DISPLAY_CLASS) && defined(UITASK_HAS_LOW_BATT_STATS)
++    lb = ui_task.getLowBattTrips(); lb_mv = ui_task.getLowBattLastMv();   // bench builds are T1000-E only
++    #endif
++    unsigned long rt = 0;
++    #ifdef RX_SILENCE_RECOVERY_SECS
++    rt = t1p_last_recover_ms;
++    #endif
++    sprintf(&reply[strlen(reply)], " lb:%u/%u pf:%lu pb:%lu sv:%lu/%lu bl:%lu rt:%lu nc:%d dirty:%d", lb, lb_mv, (unsigned long)_store->getTestPageFlushes(),
++            (unsigned long)_store->getTestProgBytes(), (unsigned long)t1p_last_save_ms, (unsigned long)t1p_max_save_ms,
++            (unsigned long)_store->getTestLastBlobMs(), rt, (int)getNumContacts(),
++            dirty_contacts_expiry ? (int)((long)(dirty_contacts_expiry - millis()) / 1000) : -1);
++  #endif
++    return true;
++  }
++#ifdef T1P_TEST_HOOKS
++  if (strcmp(command, "test rxdead") == 0) {       // receiver silently stopped: radio in standby, driver still thinks Rx
++    extern RADIO_CLASS radio;
++    radio.standby();
++    strcpy(reply, "OK - radio in standby behind the driver's back");
++    return true;
++  }
++  if (strcmp(command, "test dirty") == 0) {        // as if an advert from a known contact had just arrived
++    scheduleContactsSave(ADV_CONTACTS_WRITE_DELAY, false);
++    strcpy(reply, "OK");
++    return true;
++  }
++  if (strcmp(command, "test dirtybg") == 0) {      // as if a path update / room sync mark had just arrived
++    scheduleContactsSave(BG_CONTACTS_WRITE_DELAY, false);
++    strcpy(reply, "OK");
++    return true;
++  }
++  if (strcmp(command, "test dirtyuser") == 0) {    // as if the user had just edited a contact
++    scheduleContactsSave(LAZY_CONTACTS_WRITE_DELAY, true);
++    strcpy(reply, "OK");
++    return true;
++  }
++  if (strcmp(command, "test flush") == 0) {
++    flushPendingWrites();
++    strcpy(reply, "OK");
++    return true;
++  }
++#endif
++
+   if (strcmp(command, "reboot") == 0) {
++    flushPendingWrites();
+     board.reboot(); // doesn't return
+     return true;
+   }
+ 
+   if (strcmp(command, "poweroff") == 0 || strcmp(command, "shutdown") == 0) {
++    flushPendingWrites();
+     board.powerOff(); // doesn't return
+     return true;
+   }
+@@ -2609,10 +2752,36 @@ void MyMesh::loop() {
+   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
+     saveContacts();
+     dirty_contacts_expiry = 0;
++    _store->flushBlobs(false);   // rides along when it is due
+   }
++
++#ifdef RX_SILENCE_RECOVERY_SECS
++  checkRxWatchdog();
++#endif
++
++#if defined(T1P_TEST_HOOKS) && defined(T1P_DIAG_SERIAL_SECS)
++  {   // bench builds whose USB serial port is not the app link: print the diagnostics line there
++    static unsigned long next_diag = 0;
++    if ((long)(millis() - next_diag) >= 0) {
++      next_diag = millis() + T1P_DIAG_SERIAL_SECS * 1000UL;
++      reply_buf[0] = 0;
++      handleCommand("get diag", 0, reply_buf);
++      Serial.printf("up:%lu.%03lu %s\r\n", (unsigned long)(millis() / 1000), (unsigned long)(millis() % 1000), reply_buf);
++    }
++    while (Serial.available()) {   // 'R' = reboot, to test repeated boots
++      if (Serial.read() == 'R') {
++        flushPendingWrites();
++        board.reboot();
++      }
++    }
++  }
++#endif
+ }
+ 
+ // To check if there is pending work
+ bool MyMesh::hasPendingWork() const {
+-  return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
++  if (_mgr->getOutboundTotal() > 0) return true;
++  if (_iter_started) return true;   // streaming contacts to the app: don't idle between frames (upstream PR #4141)
++  // a contacts write keeps the MCU awake only once it is imminent; a background write can be many minutes away
++  return dirty_contacts_expiry != 0 && millisHasNowPassed(dirty_contacts_expiry - LAZY_CONTACTS_WRITE_DELAY);
+ }
+diff --git a/examples/companion_radio/MyMesh.h b/examples/companion_radio/MyMesh.h
+index 28694b8c..712bb739 100644
+--- a/examples/companion_radio/MyMesh.h
++++ b/examples/companion_radio/MyMesh.h
+@@ -101,6 +101,7 @@ public:
+   void handleCmdFrame(size_t len);
+ 
+   void enterCLIRescue() override;
++  void flushPendingWrites() override;   // call before a deliberate reboot or power-off
+   void savePrefs() override {
+     _prefs.node_lat = sensors.node_lat;
+     _prefs.node_lon = sensors.node_lon;
+@@ -214,6 +215,7 @@ private:
+   // helpers, short-cuts
+   void saveChannels() { _store->saveChannels(this); }
+   void saveContacts();
++  void scheduleContactsSave(uint32_t delay_millis, bool debounce);   // debounce = user edit; otherwise never pushes a save out
+ 
+   DataStore* _store;
+   NodePrefs _prefs;
+@@ -237,6 +239,18 @@ private:
+   uint8_t *sign_data;
+   uint32_t sign_data_len;
+   unsigned long dirty_contacts_expiry;
++  uint32_t n_contact_saves = 0;
++#ifdef T1P_TEST_HOOKS
++  uint32_t t1p_last_save_ms = 0, t1p_max_save_ms = 0;   // how long a contacts save held up the main loop
++  uint32_t t1p_last_recover_ms = 0;                     // how long a radio re-init took
++#endif
++#ifdef RX_SILENCE_RECOVERY_SECS
++  unsigned long _rx_alive_at = 0;          // millis() of the last received packet that looked sane
++  uint16_t n_radio_recoveries = 0;
++  uint16_t n_radio_recover_fails = 0;
++  void checkRxWatchdog();
++  bool recoverRadio();
++#endif
+ 
+   TransportKey send_scope;
+ 
+diff --git a/src/helpers/BaseChatMesh.h b/src/helpers/BaseChatMesh.h
+index b6aa79a8..8a05fbc8 100644
+--- a/src/helpers/BaseChatMesh.h
++++ b/src/helpers/BaseChatMesh.h
+@@ -183,6 +183,7 @@ public:
+   int findChannelIdx(const mesh::GroupChannel& ch);
+ 
+   virtual void savePrefs() { }
++  virtual void flushPendingWrites() { }   // write out anything still held back (lazy contacts etc.) before reboot/power-off
+   virtual void enterCLIRescue() { }
+ 
+   void loop();
+diff --git a/src/helpers/ui/companion-orig/UITask.cpp b/src/helpers/ui/companion-orig/UITask.cpp
+index 1eae0018..d7731263 100644
+--- a/src/helpers/ui/companion-orig/UITask.cpp
++++ b/src/helpers/ui/companion-orig/UITask.cpp
+@@ -23,6 +23,18 @@
+ #define USER_BTN_PRESSED LOW
+ #endif
+ 
++#ifdef AUTO_SHUTDOWN_MILLIVOLTS
++  // Power off cleanly before the battery is flat: a brown-out during a flash write is the usual cause of a
++  // corrupted contacts/channels filesystem. One low reading is not enough (a LoRa transmit pulls the battery
++  // down for a moment), so require several in a row, 8 s apart, and ignore readings that are not a battery.
++  #ifndef AUTO_SHUTDOWN_READINGS
++    #define AUTO_SHUTDOWN_READINGS      5
++  #endif
++  #ifndef AUTO_SHUTDOWN_MIN_VALID_MV
++    #define AUTO_SHUTDOWN_MIN_VALID_MV  2500
++  #endif
++#endif
++
+ // 'meshcore', 128x13px
+ static const uint8_t meshcore_logo [] PROGMEM = {
+     0x3c, 0x01, 0xe3, 0xff, 0xc7, 0xff, 0x8f, 0x03, 0x87, 0xfe, 0x1f, 0xfe, 0x1f, 0xfe, 0x1f, 0xfe, 
+@@ -429,11 +441,11 @@ void UITask::userLedHandler() {
+   }
+ #elif defined(PIN_STATUS_LED)
+   static int state = 0;
+-  static int next_change = 0;
+-  static int last_increment = 0;
++  static unsigned long next_change = 0;
++  static unsigned long last_increment = 0;
+ 
+-  int cur_time = millis();
+-  if (cur_time > next_change) {
++  unsigned long cur_time = millis();
++  if ((long)(cur_time - next_change) >= 0) {   // wrap-safe: a signed millis() stopped this blink after 24.8 days up
+     if (state == 0) {
+       state = 1;
+       if (_msgcount > 0) {
+@@ -464,11 +476,13 @@ void UITask::shutdown(bool restart){
+   */
+   buzzer.shutdown();
+   uint32_t buzzer_timer = millis(); // fail-safe shutdown
+-  while (buzzer.isPlaying() && (millis() - 2500) < buzzer_timer)
++  while (buzzer.isPlaying() && (millis() - buzzer_timer) < 2500)
+     buzzer.loop();
+ 
+   #endif // PIN_BUZZER
+ 
++  the_mesh->flushPendingWrites();   // contacts etc. are written lazily; don't lose them here
++
+   if (restart) {
+     _board->reboot();
+   } else {
+@@ -495,6 +509,32 @@ void UITask::loop() {
+   if (buzzer.isPlaying())  buzzer.loop();
+ #endif
+ 
++#ifdef AUTO_SHUTDOWN_MILLIVOLTS
++  {
++    static unsigned long next_batt_chck = 0;
++    static uint8_t low_batt_count = 0;
++    unsigned long now = millis();
++    if ((long)(now - next_batt_chck) >= 0) {
++      next_batt_chck = now + 8000;
++      uint16_t milliVolts = _board->getBattMilliVolts();
++      _low_batt_last_mv = milliVolts;
++      bool low = milliVolts >= AUTO_SHUTDOWN_MIN_VALID_MV && milliVolts < AUTO_SHUTDOWN_MILLIVOLTS;
++  #ifndef AUTO_SHUTDOWN_TEST_ONLY
++      if (low && _board->isExternalPowered()) low = false;   // charging or USB powered
++  #endif
++      if (!low) {
++        low_batt_count = 0;
++      } else if (++low_batt_count >= AUTO_SHUTDOWN_READINGS) {
++        low_batt_count = 0;
++        _low_batt_trips++;
++  #ifndef AUTO_SHUTDOWN_TEST_ONLY
++        shutdown();   // plays the power-off tune, flushes pending writes, powers off
++  #endif
++      }
++    }
++  }
++#endif
++
+   if (_display != NULL && _display->isOn()) {
+     static bool _firstBoot = true;
+     if(_firstBoot && (millis() - ui_started_at) >= BOOT_SCREEN_MILLIS) {
+diff --git a/src/helpers/ui/companion-orig/UITask.h b/src/helpers/ui/companion-orig/UITask.h
+index 1dc6ccb7..b6de6a20 100644
+--- a/src/helpers/ui/companion-orig/UITask.h
++++ b/src/helpers/ui/companion-orig/UITask.h
+@@ -40,6 +40,8 @@ class UITask : public AbstractUITask {
+   bool _need_refresh = true;
+   bool _displayWasOn = false;  // Track display state before button press
+   unsigned long ui_started_at;
++  uint16_t _low_batt_trips = 0;
++  uint16_t _low_batt_last_mv = 0;
+ 
+   // Button handlers
+ #ifdef PIN_USER_BTN
+@@ -71,6 +73,9 @@ public:
+              BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date);
+ 
+   bool hasDisplay() const { return _display != NULL; }
++  #define UITASK_HAS_LOW_BATT_STATS  1
++  uint16_t getLowBattTrips() const { return _low_batt_trips; }   // times the low-battery power-off fired
++  uint16_t getLowBattLastMv() const { return _low_batt_last_mv; }
+   void clearMsgPreview();
+ 
+   // MeshEventListener

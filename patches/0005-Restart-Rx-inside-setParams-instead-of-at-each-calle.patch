@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josh Hildebrand <josh@fiveforge.com>
+Date: Sun, 6 Dec 2026 16:55:06 -0500
+Subject: [PATCH] Restart Rx inside setParams() instead of at each caller
+
+Move the fix into the radio wrappers: idle() first in setParams() so the
+chip is reconfigured in standby and the next recvRaw() restarts Rx. This
+covers every runtime caller (tempradio and its revert, companion set radio
+params, KISS modem) and SX127x, where every setter drops to standby.
+Reverts the caller-side idle() calls, the public idle() and the ESPNOW stub.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fd138227de4c1a1362dd87d89c7e75c6f71f0c3e)
+---
+ examples/companion_radio/MyMesh.cpp          | 1 -
+ examples/simple_repeater/MyMesh.cpp          | 2 --
+ examples/simple_room_server/MyMesh.cpp       | 2 --
+ examples/simple_sensor/SensorMesh.cpp        | 2 --
+ src/helpers/esp32/ESPNOWRadio.h              | 1 -
+ src/helpers/radiolib/CustomLLCC68Wrapper.h   | 1 +
+ src/helpers/radiolib/CustomLR1110Wrapper.h   | 1 +
+ src/helpers/radiolib/CustomLR1121Wrapper.h   | 1 +
+ src/helpers/radiolib/CustomSTM32WLxWrapper.h | 1 +
+ src/helpers/radiolib/CustomSX1262Wrapper.h   | 1 +
+ src/helpers/radiolib/CustomSX1268Wrapper.h   | 1 +
+ src/helpers/radiolib/CustomSX1276Wrapper.h   | 1 +
+ src/helpers/radiolib/RadioLibWrappers.h      | 2 +-
+ 13 files changed, 8 insertions(+), 9 deletions(-)
+
+diff --git a/examples/companion_radio/MyMesh.cpp b/examples/companion_radio/MyMesh.cpp
+index da9d4bba..2ca0c97c 100644
+--- a/examples/companion_radio/MyMesh.cpp
++++ b/examples/companion_radio/MyMesh.cpp
+@@ -1439,7 +1439,6 @@ void MyMesh::handleCmdFrame(size_t len) {
+       savePrefs();
+ 
+       radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-      radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
+                          (uint32_t)cr);
+ 
+diff --git a/examples/simple_repeater/MyMesh.cpp b/examples/simple_repeater/MyMesh.cpp
+index a231827e..be7d68e3 100644
+--- a/examples/simple_repeater/MyMesh.cpp
++++ b/examples/simple_repeater/MyMesh.cpp
+@@ -1446,14 +1446,12 @@ void MyMesh::loop() {
+   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
+     set_radio_at = 0;                                     // clear timer
+     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+-    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Temp radio params");
+   }
+ 
+   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
+     revert_radio_at = 0;                                        // clear timer
+     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Radio params restored");
+   }
+ 
+diff --git a/examples/simple_room_server/MyMesh.cpp b/examples/simple_room_server/MyMesh.cpp
+index b130fecc..fbfbf52e 100644
+--- a/examples/simple_room_server/MyMesh.cpp
++++ b/examples/simple_room_server/MyMesh.cpp
+@@ -1068,14 +1068,12 @@ void MyMesh::loop() {
+   if (set_radio_at && millisHasNowPassed(set_radio_at)) { // apply pending (temporary) radio params
+     set_radio_at = 0;                                     // clear timer
+     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+-    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Temp radio params");
+   }
+ 
+   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) { // revert radio params to orig
+     revert_radio_at = 0;                                        // clear timer
+     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Radio params restored");
+   }
+ 
+diff --git a/examples/simple_sensor/SensorMesh.cpp b/examples/simple_sensor/SensorMesh.cpp
+index 16871d73..706ca030 100644
+--- a/examples/simple_sensor/SensorMesh.cpp
++++ b/examples/simple_sensor/SensorMesh.cpp
+@@ -1114,14 +1114,12 @@ void SensorMesh::loop() {
+   if (set_radio_at && millisHasNowPassed(set_radio_at)) {   // apply pending (temporary) radio params
+     set_radio_at = 0;  // clear timer
+     radio_driver.setParams(pending_freq, pending_bw, pending_sf, pending_cr);
+-    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Temp radio params");
+   }
+ 
+   if (revert_radio_at && millisHasNowPassed(revert_radio_at)) {   // revert radio params to orig
+     revert_radio_at = 0;  // clear timer
+     radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+-    radio_driver.idle();  // a retune can leave the chip out of Rx (SX126x image cal on >=20 MHz jumps)
+     MESH_DEBUG_PRINTLN("Radio params restored");
+   }
+ 
+diff --git a/src/helpers/esp32/ESPNOWRadio.h b/src/helpers/esp32/ESPNOWRadio.h
+index cb72836a..f474215a 100644
+--- a/src/helpers/esp32/ESPNOWRadio.h
++++ b/src/helpers/esp32/ESPNOWRadio.h
+@@ -15,7 +15,6 @@ public:
+     // no-op
+   }
+   void powerOff() { /* no-op */ }
+-  void idle() { /* no-op: no Rx state to restart */ }
+ 
+   void init();
+   int recvRaw(uint8_t* bytes, int sz) override;
+diff --git a/src/helpers/radiolib/CustomLLCC68Wrapper.h b/src/helpers/radiolib/CustomLLCC68Wrapper.h
+index b8b4096a..41499893 100644
+--- a/src/helpers/radiolib/CustomLLCC68Wrapper.h
++++ b/src/helpers/radiolib/CustomLLCC68Wrapper.h
+@@ -9,6 +9,7 @@ public:
+   CustomLLCC68Wrapper(CustomLLCC68& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomLLCC68 *)_radio)->setFrequency(freq);
+     ((CustomLLCC68 *)_radio)->setSpreadingFactor(sf);
+     ((CustomLLCC68 *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/CustomLR1110Wrapper.h b/src/helpers/radiolib/CustomLR1110Wrapper.h
+index 3c8acbb4..d0bd1293 100644
+--- a/src/helpers/radiolib/CustomLR1110Wrapper.h
++++ b/src/helpers/radiolib/CustomLR1110Wrapper.h
+@@ -9,6 +9,7 @@ public:
+   CustomLR1110Wrapper(CustomLR1110& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomLR1110 *)_radio)->setFrequency(freq);
+     ((CustomLR1110 *)_radio)->setSpreadingFactor(sf);
+     ((CustomLR1110 *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/CustomLR1121Wrapper.h b/src/helpers/radiolib/CustomLR1121Wrapper.h
+index d1b6814b..9c83e95b 100644
+--- a/src/helpers/radiolib/CustomLR1121Wrapper.h
++++ b/src/helpers/radiolib/CustomLR1121Wrapper.h
+@@ -9,6 +9,7 @@ public:
+   CustomLR1121Wrapper(CustomLR1121& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomLR1121 *)_radio)->setFrequency(freq);
+     ((CustomLR1121 *)_radio)->setSpreadingFactor(sf);
+     ((CustomLR1121 *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/CustomSTM32WLxWrapper.h b/src/helpers/radiolib/CustomSTM32WLxWrapper.h
+index bc93de75..61e1ab3a 100644
+--- a/src/helpers/radiolib/CustomSTM32WLxWrapper.h
++++ b/src/helpers/radiolib/CustomSTM32WLxWrapper.h
+@@ -10,6 +10,7 @@ public:
+   CustomSTM32WLxWrapper(CustomSTM32WLx& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomSTM32WLx *)_radio)->setFrequency(freq);
+     ((CustomSTM32WLx *)_radio)->setSpreadingFactor(sf);
+     ((CustomSTM32WLx *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/CustomSX1262Wrapper.h b/src/helpers/radiolib/CustomSX1262Wrapper.h
+index cf393200..7d439388 100644
+--- a/src/helpers/radiolib/CustomSX1262Wrapper.h
++++ b/src/helpers/radiolib/CustomSX1262Wrapper.h
+@@ -13,6 +13,7 @@ public:
+   CustomSX1262Wrapper(CustomSX1262& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomSX1262 *)_radio)->setFrequency(freq);
+     ((CustomSX1262 *)_radio)->setSpreadingFactor(sf);
+     ((CustomSX1262 *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/CustomSX1268Wrapper.h b/src/helpers/radiolib/CustomSX1268Wrapper.h
+index ba1a635e..47cbff62 100644
+--- a/src/helpers/radiolib/CustomSX1268Wrapper.h
++++ b/src/helpers/radiolib/CustomSX1268Wrapper.h
+@@ -13,6 +13,7 @@ public:
+   CustomSX1268Wrapper(CustomSX1268& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomSX1268 *)_radio)->setFrequency(freq);
+     ((CustomSX1268 *)_radio)->setSpreadingFactor(sf);
+     ((CustomSX1268 *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/CustomSX1276Wrapper.h b/src/helpers/radiolib/CustomSX1276Wrapper.h
+index 9d75ce12..f748a622 100644
+--- a/src/helpers/radiolib/CustomSX1276Wrapper.h
++++ b/src/helpers/radiolib/CustomSX1276Wrapper.h
+@@ -12,6 +12,7 @@ public:
+   CustomSX1276Wrapper(CustomSX1276& radio, mesh::MainBoard& board) : RadioLibWrapper(radio, board) { }
+ 
+   void setParams(float freq, float bw, uint8_t sf, uint8_t cr) override {
++    idle();  // standby while reconfiguring; the next recvRaw() restarts Rx
+     ((CustomSX1276 *)_radio)->setFrequency(freq);
+     ((CustomSX1276 *)_radio)->setSpreadingFactor(sf);
+     ((CustomSX1276 *)_radio)->setBandwidth(bw);
+diff --git a/src/helpers/radiolib/RadioLibWrappers.h b/src/helpers/radiolib/RadioLibWrappers.h
+index 26e2f165..02ce8343 100644
+--- a/src/helpers/radiolib/RadioLibWrappers.h
++++ b/src/helpers/radiolib/RadioLibWrappers.h
+@@ -22,6 +22,7 @@ protected:
+   int32_t _floor_sample_sum;
+   uint8_t _preamble_sf;
+ 
++  void idle();
+   void startRecv();
+   float packetScoreInt(float snr, int sf, int packet_len);
+   virtual bool isReceivingPacket() =0;
+@@ -35,7 +36,6 @@ public:
+   }
+ 
+   void begin() override;
+-  void idle();   // standby; the next recvRaw() restarts Rx. Call after a runtime setParams()
+   virtual void powerOff() { _radio->sleep(); }
+   int recvRaw(uint8_t* bytes, int sz) override;
+   uint32_t getEstAirtimeFor(int len_bytes) override;

@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: patch-build <build@localhost>
+Date: Sun, 20 Dec 2026 17:11:27 -0600
+Subject: [PATCH] t1000-e/companion: small fixes taken from upstream PRs and
+ dev
+
+- T1000-E: drive the GPS backup-power pins low in shutdownPeripherals(), after
+  the GPS driver has been stopped, so the GPS does not keep drawing from the
+  battery while the tracker is off (PR #4079).
+- T1000-E: 150 ms instead of 10 ms at board start-up. Without it some units hang
+  in Bluefruit.begin() on a reboot (issue #1780, PR #1894).
+- Ignore adverts that claim type ADV_TYPE_NONE: with auto-add on they leak one
+  contact slot per advert (dev 1b2e4404 + 7cc6d913).
+- Do not idle the MCU while a tune is playing, so note timing stays steady
+  (PR #4143, main loop part).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ examples/companion_radio/main.cpp | 6 +++++-
+ src/helpers/BaseChatMesh.cpp      | 5 +++++
+ variants/t1000-e/T1000eBoard.cpp  | 4 +++-
+ variants/t1000-e/T1000eBoard.h    | 7 ++++++-
+ 4 files changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/examples/companion_radio/main.cpp b/examples/companion_radio/main.cpp
+index 57a33c17..d475572d 100644
+--- a/examples/companion_radio/main.cpp
++++ b/examples/companion_radio/main.cpp
+@@ -363,7 +363,11 @@ void loop() {
+   external_watchdog.loop();
+ #endif
+ 
+-  if (!the_mesh.hasPendingWork()) {
++  bool buzzer_busy = false;
++#if defined(DISPLAY_CLASS) && defined(PIN_BUZZER)
++  buzzer_busy = rtttl::isPlaying();   // keep note timing steady (upstream PR #4143)
++#endif
++  if (!the_mesh.hasPendingWork() && !buzzer_busy) {
+ #if defined(NRF52_PLATFORM)
+     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
+ #endif
+diff --git a/src/helpers/BaseChatMesh.cpp b/src/helpers/BaseChatMesh.cpp
+index 0e0b9beb..c3cbb9bb 100644
+--- a/src/helpers/BaseChatMesh.cpp
++++ b/src/helpers/BaseChatMesh.cpp
+@@ -126,6 +126,11 @@ void BaseChatMesh::onAdvertRecv(mesh::Packet* packet, const mesh::Identity& id,
+     MESH_DEBUG_PRINTLN("onAdvertRecv: invalid app_data, or name is missing: len=%d", app_data_len);
+     return;
+   }
++  if (parser.getType() == ADV_TYPE_NONE) {
++    // ADV_TYPE_NONE marks our own temporary (anon request) slots; a contact must never be stored with it
++    MESH_DEBUG_PRINTLN("onAdvertRecv: ignoring advert with type NONE");
++    return;
++  }
+ 
+   ContactInfo* from = NULL;
+   for (int i = 0; i < num_contacts; i++) {
+diff --git a/variants/t1000-e/T1000eBoard.cpp b/variants/t1000-e/T1000eBoard.cpp
+index 1d3ce423..09e52ca8 100644
+--- a/variants/t1000-e/T1000eBoard.cpp
++++ b/variants/t1000-e/T1000eBoard.cpp
+@@ -18,5 +18,7 @@ void T1000eBoard::begin() {
+ 
+   Wire.begin();
+ 
+-  delay(10);   // give sx1262 some time to power up
++  // 150 ms rather than 10: on some units a boot that reaches Bluefruit.begin() too early hangs there
++  // (upstream issue #1780 / PR #1894: six T1000-Es that only boot reliably with this delay)
++  delay(150);
+ }
+\ No newline at end of file
+diff --git a/variants/t1000-e/T1000eBoard.h b/variants/t1000-e/T1000eBoard.h
+index 653bea61..4dbe4d7f 100644
+--- a/variants/t1000-e/T1000eBoard.h
++++ b/variants/t1000-e/T1000eBoard.h
+@@ -35,7 +35,10 @@ public:
+     return "Seeed Tracker T1000-E";
+   }
+ 
+-  void powerOff() override {
++  void shutdownPeripherals() override {
++    NRF52Board::shutdownPeripherals();
++
++    // must come last: stopping the GPS driver sets GPS_VRTC_EN high for its backup sleep
+     #ifdef HAS_GPS
+         digitalWrite(GPS_VRTC_EN, LOW);
+         digitalWrite(GPS_RESET, LOW);
+@@ -43,7 +46,9 @@ public:
+         digitalWrite(GPS_RTC_INT, LOW);
+         digitalWrite(GPS_EN, LOW);
+     #endif
++  }
+ 
++  void powerOff() override {
+     #ifdef BUZZER_EN
+         digitalWrite(BUZZER_EN, LOW);
+     #endif

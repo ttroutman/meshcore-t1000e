@@ -1,0 +1,12 @@
+# build products and images: never commit
+work/
+out/
+.venv/
+*.zip
+*.uf2
+*.hex
+*.bin
+# device backups contain the node PRIVATE KEY
+backups/
+__pycache__/
+.DS_Store

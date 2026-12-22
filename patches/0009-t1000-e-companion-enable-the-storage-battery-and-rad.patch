@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: patch-build <build@localhost>
+Date: Sun, 20 Dec 2026 17:11:27 -0600
+Subject: [PATCH] t1000-e companion: enable the storage, battery and radio
+ tuning; bench builds
+
+Both companion builds (USB and BLE) now get:
+  BG_CONTACTS_WRITE_DELAY=30 min, ADV_CONTACTS_WRITE_DELAY=6 h,
+  ADV_BLOBS_RAM_CACHE, RX_SILENCE_RECOVERY_SECS=600, AUTO_SHUTDOWN_MILLIVOLTS=3400
+
+Bench-only environments, never for a device in use:
+  t1000e_companion_radio_usb_test / _ble_test  short timers and test commands
+  t1000e_companion_radio_usb_stock             untuned, with the measuring hooks
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ variants/t1000-e/platformio.ini | 58 +++++++++++++++++++++++++++++++--
+ 1 file changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/variants/t1000-e/platformio.ini b/variants/t1000-e/platformio.ini
+index 4fda814b..642da04e 100644
+--- a/variants/t1000-e/platformio.ini
++++ b/variants/t1000-e/platformio.ini
+@@ -68,7 +68,33 @@ build_src_filter = ${t1000-e.build_src_filter}
+ lib_deps = ${t1000-e.lib_deps}
+   stevemarple/MicroNMEA @ ^2.0.6
+ 
+-[env:t1000e_companion_radio_usb]
++; Battery-companion tuning shared by the USB and BLE builds (each is explained where it is used):
++;  BG_CONTACTS_WRITE_DELAY   learned paths / room sync marks are saved within 30 min (user edits: 5 s, as before)
++;  ADV_CONTACTS_WRITE_DELAY  contact changes that come from adverts are saved within 6 h
++;  ADV_BLOBS_RAM_CACHE       advert blobs live in RAM; the file is rewritten every 6 h and before reboot/power-off
++;  RX_SILENCE_RECOVERY_SECS  re-initialise the radio after 10 min without a single sane packet (#4120)
++;  AUTO_SHUTDOWN_MILLIVOLTS  power off cleanly (5 low readings in a row, not on USB) before the battery is flat
++[t1000e_tuned]
++flags =
++  -D BG_CONTACTS_WRITE_DELAY=1800000
++  -D ADV_CONTACTS_WRITE_DELAY=21600000
++  -D ADV_BLOBS_RAM_CACHE=1
++  -D RX_SILENCE_RECOVERY_SECS=600
++  -D AUTO_SHUTDOWN_MILLIVOLTS=3400
++
++; Bench-test values for the same features, plus test commands. Never give this build to a user.
++[t1000e_tuned_test]
++flags =
++  -D T1P_TEST_HOOKS=1
++  -D BG_CONTACTS_WRITE_DELAY=60000
++  -D ADV_CONTACTS_WRITE_DELAY=120000
++  -D ADV_BLOBS_RAM_CACHE=1
++  -D ADV_BLOBS_WRITE_INTERVAL_MS=150000
++  -D RX_SILENCE_RECOVERY_SECS=45
++  -D AUTO_SHUTDOWN_MILLIVOLTS=5000
++  -D AUTO_SHUTDOWN_TEST_ONLY=1
++
++[t1000e_companion_usb]
+ extends = t1000-e
+ board_build.ldscript = boards/nrf52840_s140_v7_extrafs.ld
+ board_upload.maximum_size = 708608
+@@ -95,7 +121,23 @@ lib_deps = ${t1000-e.lib_deps}
+   stevemarple/MicroNMEA @ ^2.0.6
+   end2endzone/NonBlockingRTTTL@^1.3.0
+ 
+-[env:t1000e_companion_radio_ble]
++[env:t1000e_companion_radio_usb]
++extends = t1000e_companion_usb
++build_flags = ${t1000e_companion_usb.build_flags}
++  ${t1000e_tuned.flags}
++
++[env:t1000e_companion_radio_usb_test]
++extends = t1000e_companion_usb
++build_flags = ${t1000e_companion_usb.build_flags}
++  ${t1000e_tuned_test.flags}
++
++; No tuning at all, with the measuring hooks: the 'before' for comparisons. Bench use only.
++[env:t1000e_companion_radio_usb_stock]
++extends = t1000e_companion_usb
++build_flags = ${t1000e_companion_usb.build_flags}
++  -D T1P_TEST_HOOKS=1
++
++[t1000e_companion_ble]
+ extends = t1000-e
+ board_build.ldscript = boards/nrf52840_s140_v7_extrafs.ld
+ board_upload.maximum_size = 708608
+@@ -127,6 +169,18 @@ lib_deps = ${t1000-e.lib_deps}
+   stevemarple/MicroNMEA @ ^2.0.6
+   end2endzone/NonBlockingRTTTL@^1.3.0
+ 
++[env:t1000e_companion_radio_ble]
++extends = t1000e_companion_ble
++build_flags = ${t1000e_companion_ble.build_flags}
++  ${t1000e_tuned.flags}
++
++; Bench use only: test timers, and the diagnostics line printed on the USB serial port every 15 s.
++[env:t1000e_companion_radio_ble_test]
++extends = t1000e_companion_ble
++build_flags = ${t1000e_companion_ble.build_flags}
++  ${t1000e_tuned_test.flags}
++  -D T1P_DIAG_SERIAL_SECS=15
++
+ [env:t1000e_kiss_modem]
+ extends = t1000-e
+ build_src_filter = ${t1000-e.build_src_filter}
